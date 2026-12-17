@@ -4,6 +4,9 @@ import os
 import urllib.parse
 import zipfile
 import requests
+import pandas as pd
+
+BASE_APP_URL = "https://pokedex-aeronaves-3xhqk2mj2r7spoepkaivkc.streamlit.app"
 
 try:
   from IPython.display import Image, display
@@ -24,6 +27,11 @@ class Aeronave:
   velocidade_kmh: str | None = None
   alcance_km: str | None = None
   capturada: bool = False
+
+  @property
+  def url_direta(self) -> str:
+    codigo = self.codigo_icao.strip().upper()
+    return f"{BASE_APP_URL}/?icao={codigo}"
 
   @property
   def categoria(self) -> str:
@@ -68,6 +76,7 @@ class Aeronave:
         display(Image(url=self.imagem_url, width=450))
     else:
       print("\n⚠️ Nenhuma foto retornada pela Wikipédia.")
+    print(f"🔗 URL direta: {self.url_direta}")
     print("=" * 60)
 
   def exibir_ficha(self):
@@ -141,6 +150,21 @@ class PokedexAeronaves:
     self.detalhes_salvos = self._ler_json(self.cache_detalhes)
     self.headers = {"User-Agent": "PokedexCOMP2/1.0 (https://google.com)"}
 
+  def url_direta(self, codigo_icao: str) -> str:
+    codigo = codigo_icao.strip().upper()
+    return f"{BASE_APP_URL}/?icao={codigo}"
+
+  def preencher_imagens_lote(self, codigos_icao: list[str], limite: int = 20):
+    consultadas = 0
+    for codigo in codigos_icao:
+      if consultadas >= limite:
+        break
+      aero = self.aeronaves.get(codigo.strip().upper())
+      if not aero or aero.imagem_url:
+        continue
+      self.consultar_wikipedia(aero)
+      consultadas += 1
+
   def _ler_json(self, caminho: str) -> dict:
     if os.path.exists(caminho):
       with open(caminho, "r", encoding="utf-8") as f:
@@ -165,15 +189,55 @@ class PokedexAeronaves:
 
   def carregar_catalogo(self):
     dados = self._ler_json(self.cache_base)
+
     if not dados and os.path.exists(self.arquivo_zip):
       with zipfile.ZipFile(self.arquivo_zip, "r") as z:
         nome_json = next(f for f in z.namelist() if f.endswith(".json"))
         with z.open(nome_json) as f:
           dados = json.load(f)
-      self._salvar_json(self.cache_base, dados)
 
     if not dados:
       raise FileNotFoundError(f"Arquivo '{self.arquivo_zip}' não encontrado.")
+
+    # LIMPEZA DOS DADOS COM PANDAS
+
+    total_original = len(dados)
+
+    # Transforma o dicionário em DataFrame
+    df = pd.DataFrame.from_dict(dados, orient="index")
+    df.index.name = "icao"
+    df = df.reset_index()
+
+    # Padroniza os códigos ICAO
+    df["icao"] = df["icao"].astype("string").str.strip().str.upper()
+
+    # Remove registros sem código ICAO
+    df = df.dropna(subset=["icao"])
+    df = df[df["icao"] != ""]
+
+    # Remove registros duplicados
+    df = df.drop_duplicates(subset=["icao"], keep="first")
+
+    # Trata valores ausentes e padroniza os textos
+    for coluna in ["desc", "wtc"]:
+      if coluna in df.columns:
+        df[coluna] = df[coluna].astype("string").str.strip().str.upper()
+        df[coluna] = df[coluna].fillna("")
+
+    # Converte novamente para dicionário
+    df = df.astype(object).where(pd.notna(df), None)
+    dados = df.set_index("icao").to_dict(orient="index")
+
+    # Salva os dados tratados
+    self._salvar_json(self.cache_base, dados)
+
+    # Exibe o resultado da limpeza
+    print("\n🧹 LIMPEZA DOS DADOS ICAO")
+    print(f"Registros originais: {total_original}")
+    print(f"Registros após limpeza: {len(dados)}")
+    print(f"Registros removidos: {total_original - len(dados)}")
+
+    # CRIAÇÃO DOS OBJETOS DA POKÉDEX
 
     for icao, info in dados.items():
       motor = self._decodificar_motor(info.get("desc", ""))
@@ -182,6 +246,7 @@ class PokedexAeronaves:
 
       if icao in FICHAS_BASE:
         nome, cat, vel, alc, extra = FICHAS_BASE[icao]
+
         if cat == "Comercial":
           aero = AeronaveComercial(icao, nome, motor, porte, evo, None, None, vel, alc, False, extra)
         else:
@@ -194,10 +259,12 @@ class PokedexAeronaves:
         aero.capturada = s.get("capturada", False)
         aero.descricao = s.get("descricao")
         aero.imagem_url = s.get("imagem_url")
+
         if s.get("nome"):
           aero.nome = s["nome"]
 
       self.aeronaves[icao] = aero
+
     print(f"✅ Pokédex carregada com {len(self.aeronaves)} aeronaves!\n")
 
   def buscar_codigos(self, termo: str):
@@ -233,7 +300,9 @@ class PokedexAeronaves:
           aero.nome = s.get("title", aero.nome)
         aero.descricao = s.get("extract")
         aero.imagem_url = (s.get("thumbnail") or {}).get("source") or (s.get("originalimage") or {}).get("source")
-        self.detalhes_salvos[aero.codigo_icao] = asdict(aero)
+        dados_aero = asdict(aero)
+        dados_aero["url_direta"] = aero.url_direta
+        self.detalhes_salvos[aero.codigo_icao] = dados_aero
         self._salvar_json(self.cache_detalhes, self.detalhes_salvos)
         print("✅ Dados e foto carregados!")
     except Exception as e:
@@ -256,7 +325,9 @@ class PokedexAeronaves:
       print("❌ Código ICAO não encontrado. Inspecione o modelo na opção 3 primeiro.")
       return
     aero.capturada = True
-    self.detalhes_salvos[aero.codigo_icao] = asdict(aero)
+    dados_aero = asdict(aero)
+    dados_aero["url_direta"] = aero.url_direta
+    self.detalhes_salvos[aero.codigo_icao] = dados_aero
     self._salvar_json(self.cache_detalhes, self.detalhes_salvos)
     print(f"🎉 Avistamento registrado! [{aero.codigo_icao}] {aero.nome} adicionado ao Meu Hangar!")
 
